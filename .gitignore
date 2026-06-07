@@ -1,0 +1,36 @@
+# Datasets — too large for git (each ~400 MB of .npz files)
+synth_dataset*/
+
+# Older intermediate runs — only dualnet_v3 is the final model
+runs/dualnet_v1/
+runs/dualnet_v2/
+runs/smoke/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Training logs
+*.log
+
+# Temp Word lock files
+~$*
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+
+# Old project documents (Hebrew planning docs, intermediate presentations)
+*.pptx
+תוכנית עבודה*
+תכנית עבודה*
+כתיבה*
+מצגת*
+רפרנסים/
+תרגילים/
+data/
+Dataset/

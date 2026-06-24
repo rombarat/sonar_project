@@ -121,21 +121,6 @@ class SimConfig:
     scan_angle_max_deg: float = 90.0
     scan_angle_step_deg: float = 1.0
 
-    # -------- physics hardening (domain randomization) --------
-    # When enabled, the *true* array that RECEIVES the signal is randomly
-    # imperfect per scene (gain/phase miscalibration, position jitter) and the
-    # channel adds multipath — but DAS beamforms with the NOMINAL ideal ULA.
-    # This mismatch destroys the perfectly-predictable single-source sidelobe
-    # template that an idealized simulation otherwise hands the classifier for
-    # free, forcing it to rely on genuine spatial structure instead.
-    enable_hardening:   bool  = False
-    gain_std:           float = 0.12     # per-element amplitude error (fractional)
-    phase_std_deg:      float = 15.0     # per-element electronic phase error (deg)
-    pos_jitter_frac:    float = 0.04     # per-element position jitter (× spacing)
-    multipath_prob:     float = 0.80     # P(a source gets a surface-bounce path)
-    multipath_rho:      tuple = (0.3, 0.7)      # reflection coefficient range
-    multipath_delay_ms: tuple = (0.2, 2.5)      # echo delay range (ms)
-
 
 # =============================================================================
 # Noise generator registry  (extension point)
@@ -195,116 +180,6 @@ def _pink(rng, shape):  return _power_law_noise(rng, shape, alpha=1.0)
 def _brown(rng, shape): return _power_law_noise(rng, shape, alpha=2.0)
 
 
-# -----------------------------------------------------------------------------
-# Physically-grounded OCEAN AMBIENT NOISE  (Wenz curves / Knudsen spectra)
-# -----------------------------------------------------------------------------
-# White Gaussian noise (WGN) is *not* what a real hydrophone array sees. Decades
-# of measurements (Knudsen et al. 1948; Wenz 1962; Urick, "Principles of
-# Underwater Sound", 1983; Cato 1976 for shallow water) show ocean ambient noise
-# is strongly COLOURED, with a spectral level that falls steeply toward higher
-# frequency. In the band this simulator works in (DC–8 kHz, focus ≈ 1500 Hz) the
-# spectrum is dominated by two researcher-characterised components:
-#
-#   1. Distant-shipping / traffic noise  — a hump in the ~20–200 Hz region
-#      (dominant in deep water with established shipping lanes).
-#   2. Wind/wave-driven "Knudsen" noise   — dominant from ~200 Hz upward, with a
-#      well-documented slope of about −17 dB/decade  (≈ −5 to −6 dB/octave),
-#      i.e. PSD ∝ f^(−1.7).  This is the canonical Knudsen/Wenz wind-noise slope.
-#
-# We model the ambient PSD directly in physical Hz, build a per-element random
-# field whose power spectrum matches that shape, and hand it to make_noise(),
-# which then rescales it to whatever RMS the requested SNR demands. (Only the
-# SHAPE matters here — the absolute level is set by SNR downstream — so the two
-# presets differ in COLOUR, exactly the one variable we want to study.)
-#
-# Two presets, after the deep- vs shallow-water distinction in the literature:
-#
-#   "ocean_deep"    Wenz deep-water reference:   moderate distant-shipping hump
-#                   + wind-driven −17 dB/decade roll-off. Quiet at high freq.
-#
-#   "ocean_shallow" Coastal / shallow-water:     stronger & broader local
-#                   shipping, a GENTLER −10 dB/decade wind slope, and an added
-#                   high-frequency shelf standing in for snapping-shrimp / surf
-#                   noise (Cato; Urick) — so the kHz band stays "whiter" and the
-#                   overall spectrum is flatter and more energetic than deep water.
-
-# Physical sample rate the ambient models assume. Matches SimConfig.fs; the noise
-# generator API is gen(rng, shape) and does not receive fs, so we anchor it here.
-_AMBIENT_FS_HZ: float = 16000.0
-
-
-def _shaped_colored_noise(rng: np.random.Generator, shape: tuple,
-                          psd_fn) -> np.ndarray:
-    """
-    Per-element coloured noise whose power spectrum follows ``psd_fn(f_hz)``.
-    Built by shaping an i.i.d. white complex spectrum by sqrt(PSD) and inverse-
-    FFTing — the same technique as :func:`_power_law_noise`, but with an
-    arbitrary (physically-motivated) target spectrum instead of a pure power law.
-    """
-    n_el, n_t = shape
-    n_freqs   = n_t // 2 + 1
-    f_hz      = np.fft.rfftfreq(n_t, 1.0 / _AMBIENT_FS_HZ).astype(np.float64)  # (F,)
-    amp       = np.sqrt(np.maximum(psd_fn(f_hz), 0.0))                          # |H(f)|
-    amp[0]    = 0.0                                                             # no DC
-    out = np.empty(shape, dtype=np.float64)
-    for k in range(n_el):
-        re   = rng.standard_normal(n_freqs)
-        im   = rng.standard_normal(n_freqs)
-        spec = (re + 1j * im) * amp
-        spec[0] = 0.0
-        if n_t % 2 == 0:
-            spec[-1] = spec[-1].real        # real Nyquist bin for even length
-        out[k] = np.fft.irfft(spec, n=n_t)
-    return out
-
-
-def _wenz_deep_psd(f_hz: np.ndarray) -> np.ndarray:
-    """
-    Deep-water Wenz/Knudsen ambient PSD shape (linear power, arbitrary scale).
-
-      • wind/wave (Knudsen): PSD ∝ f^(−1.7)  ⇒  −17 dB/decade above ~150 Hz,
-        plateauing below ~150 Hz (the low-frequency wind-noise turnover).
-      • distant shipping: a log-normal hump centred near 60 Hz.
-    """
-    f      = np.asarray(f_hz, dtype=np.float64)
-    f_eff  = np.sqrt(f**2 + 150.0**2)                 # low-f plateau corner
-    wind   = (f_eff / 1000.0) ** (-1.7)               # −17 dB/decade
-    lf     = np.log10(np.maximum(f, 1.0))
-    ship   = np.exp(-0.5 * ((lf - np.log10(60.0)) / 0.30) ** 2)  # hump ~60 Hz
-    return wind + 8.0 * ship
-
-
-def _wenz_shallow_psd(f_hz: np.ndarray) -> np.ndarray:
-    """
-    Shallow-water / coastal ambient PSD shape (linear power, arbitrary scale).
-
-      • wind/wave: GENTLER −10 dB/decade slope (PSD ∝ f^(−1.0)) — shallow water
-        is acoustically "whiter" at high frequency than deep water.
-      • shipping: stronger and broader local-traffic hump (~80 Hz).
-      • snapping-shrimp / surf shelf: a mild rise toward the top of the band,
-        keeping the kHz region energetic (Cato 1976; Urick 1983).
-    """
-    f      = np.asarray(f_hz, dtype=np.float64)
-    f_eff  = np.sqrt(f**2 + 150.0**2)
-    wind   = (f_eff / 1000.0) ** (-1.0)               # −10 dB/decade
-    lf     = np.log10(np.maximum(f, 1.0))
-    ship   = np.exp(-0.5 * ((lf - np.log10(80.0)) / 0.45) ** 2)  # broader hump
-    shrimp = 0.04 * (f / 4000.0)                      # high-frequency shelf
-    return wind + 16.0 * ship + np.maximum(shrimp, 0.0)
-
-
-@register_noise("ocean_deep")
-@register_noise("wenz_deep")                # alias
-def _ocean_deep(rng, shape):
-    return _shaped_colored_noise(rng, shape, _wenz_deep_psd)
-
-
-@register_noise("ocean_shallow")
-@register_noise("wenz_shallow")             # alias
-def _ocean_shallow(rng, shape):
-    return _shaped_colored_noise(rng, shape, _wenz_shallow_psd)
-
-
 # Example of how to add your own noise type from outside this file:
 #
 #   from sonar_simulator import register_noise
@@ -337,9 +212,6 @@ class SonarSimulator:
                  rng: Optional[np.random.Generator] = None):
         self.cfg = cfg
         self.rng = rng if rng is not None else np.random.default_rng()
-        # Per-scene true-array imperfections (set in generate_one when hardening
-        # is enabled, else None → ideal array, original behaviour).
-        self._scene_errors: Optional[dict] = None
 
     # ----------------------------- geometry ------------------------------------
 
@@ -358,62 +230,6 @@ class SonarSimulator:
                  np.float32(math.sin(theta_rad)) * x * f /
                  np.float32(self.cfg.array_params.sound_speed))      # (N,F) float32
         return (np.cos(phase) - 1j * np.sin(phase)).astype(np.complex64)
-
-    # --------------------- physics-hardening (domain randomization) ------------
-
-    def _draw_array_errors(self) -> dict:
-        """
-        Draw a fresh set of per-element TRUE-array imperfections for one scene:
-        amplitude gains, electronic phase offsets, and position jitter. These
-        corrupt how the signal is RECEIVED; beamforming still uses the nominal
-        ideal ULA, so the mismatch is what the model has to cope with.
-        """
-        n   = self.cfg.array_params.num_elements
-        cfg = self.cfg
-        gain  = 1.0 + self.rng.normal(0.0, cfg.gain_std, n)
-        gain  = np.clip(gain, 0.3, 2.0).astype(np.float32)
-        phase = self.rng.normal(0.0, math.radians(cfg.phase_std_deg), n).astype(np.float32)
-        djx   = self.rng.normal(0.0, cfg.pos_jitter_frac * cfg.array_params.spacing,
-                                n).astype(np.float32)
-        return {"gain": gain, "phase": phase, "djx": djx}
-
-    def _true_steering_vector(self, theta_rad: float,
-                              freqs: np.ndarray) -> np.ndarray:
-        """
-        Steering vector of the *true* (imperfect) array used for PROPAGATION:
-        nominal positions + jitter, a frequency-independent electronic phase
-        offset, and a per-element gain. Falls back to the ideal steering vector
-        when no scene errors are active.
-        """
-        err = self._scene_errors
-        if err is None:
-            return self.steering_vector(theta_rad, freqs)
-        x_true = (self.element_positions.astype(np.float32) + err["djx"])[:, None]  # (N,1)
-        f      = np.asarray(freqs, dtype=np.float32)[None, :]                        # (1,F)
-        phase  = (np.float32(2.0 * math.pi) * np.float32(math.sin(theta_rad))
-                  * x_true * f / np.float32(self.cfg.array_params.sound_speed))      # (N,F)
-        phase += err["phase"][:, None]                       # electronic offset
-        A = (np.cos(phase) - 1j * np.sin(phase)).astype(np.complex64)
-        return A * err["gain"][:, None].astype(np.complex64)  # per-element gain
-
-    def _apply_multipath(self, clip: np.ndarray) -> np.ndarray:
-        """
-        Optional surface-bounce echo (Lloyd's mirror): a delayed, attenuated copy
-        of the source arriving at the SAME bearing. Produces comb filtering in the
-        spectrum — a hallmark of real shallow/ocean channels — without changing
-        the scene's bearing count (so the 1-vs-2 label semantics are preserved).
-        """
-        cfg = self.cfg
-        if not cfg.enable_hardening or self.rng.uniform() >= cfg.multipath_prob:
-            return clip
-        rho   = float(self.rng.uniform(*cfg.multipath_rho))
-        rho  *= 1.0 if self.rng.uniform() < 0.5 else -1.0
-        delay = int(self.rng.uniform(*cfg.multipath_delay_ms) / 1000.0 * cfg.fs)
-        if delay <= 0 or delay >= len(clip):
-            return clip
-        out = clip.copy()
-        out[delay:] += np.float32(rho) * clip[:-delay]
-        return out.astype(np.float32)
 
     def analytical_beam_pattern(self, theta_steer_rad: float,
                                 theta_scan_rad: np.ndarray,
@@ -525,9 +341,7 @@ class SonarSimulator:
         n     = signal.shape[0]
         S     = np.fft.rfft(signal.astype(np.float32)).astype(np.complex64)  # (F,)
         freqs = np.fft.rfftfreq(n, 1.0 / self.cfg.fs).astype(np.float32)    # (F,)
-        # Use the TRUE (possibly imperfect) array for reception; beamforming
-        # later uses the nominal ideal steering vector.
-        A     = self._true_steering_vector(theta_rad, freqs)                  # (N,F) complex64
+        A     = self.steering_vector(theta_rad, freqs)                        # (N,F) complex64
         X     = np.float32(amplitude) * A * S[None, :]                       # (N,F) complex64
         return np.fft.irfft(X.astype(np.complex128), n=n, axis=1).astype(np.float32)
 
@@ -731,16 +545,10 @@ class SonarSimulator:
         scene = self._sample_scene()
         n_t = int(self.cfg.fs * self.cfg.duration_s)
 
-        # Per-scene true-array imperfections (None → ideal array). Drawn once so
-        # ALL sources in this scene share the same physical array, as in reality.
-        self._scene_errors = (self._draw_array_errors()
-                              if self.cfg.enable_hardening else None)
-
         # Build superposition at the array
         mc = np.zeros((self.cfg.array_params.num_elements, n_t), dtype=np.float32)
         for theta_deg, sir_db in zip(scene["angles_deg"], scene["sirs_db"]):
             clip = self._safe_random_clip(wav_pool)
-            clip = self._apply_multipath(clip)   # optional surface-bounce echo
             amp = 10.0 ** (-sir_db / 20.0)      # loud=1.0, quieter<1.0
             mc += self.propagate_source(clip, math.radians(theta_deg), amp)
 

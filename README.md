@@ -80,55 +80,6 @@ At threshold 0.20 (recall-maximising, precision ≥ 90%): recall rises to 98%.
 
 Cross-dataset generalisation: v1 (easy, SNR +5–20 dB) → 87.1% Acc; v2 (mid-difficulty) → 96.9% Acc.
 
-## Extension — realistic ocean ambient noise (white → colored)
-
-The base model trains and tests with **White Gaussian Noise**, which is not what a real
-hydrophone array hears. We added physically-grounded **ocean ambient noise** after the
-**Wenz curves (1962)** and **Knudsen spectra (1948)** — `ocean_deep` (wind-driven
-−17 dB/decade slope + distant-shipping hump) and `ocean_shallow` (gentler −12 dB/decade,
-elevated coastal spectrum) — plus **physics hardening** (per-element gain/phase
-miscalibration, array position jitter, and multipath) so the scenes aren't trivially
-predictable, and re-ran the whole pipeline.
-
-| Noise type | White-noise model (zero-shot) | Model retrained on it | T1 recall (SIR≥23) |
-|---|---|---|---|
-| White (control) | 95.0% Acc | 98.0% Acc | 0.969 |
-| `ocean_deep` | **52.0% Acc** (AUC still 0.974) | **96.0% Acc** | **0.897** |
-| `ocean_shallow` | **52.0% Acc** (AUC still 0.990) | **94.0% Acc** | **0.897** |
-
-**Finding:** a white-noise-trained model **collapses to chance** on ocean noise at its
-default threshold (it false-alarms constantly), but its **ranking ability survives
-(AUC ≈ 0.97–0.99)** — the failure is *calibration/normalization*, not capacity. **Retraining
-on the colored noise recovers performance to 94–96%**, and the model then **degrades
-gracefully in the hardest regime** (T1 recall ≈ 0.90, matching the original real-data 0.885),
-confirming it genuinely solves the sidelobe-masking problem rather than a shortcut.
-
-Full methodology, figures, and reproduction steps: **[`EXPERIMENT_COLORED_NOISE.md`](EXPERIMENT_COLORED_NOISE.md)**.
-New/changed files: `sonar_simulator.py` (ocean noise types + physics hardening),
-`make_sources.py`, `gen_dataset.py`, `train_on.py`, `compare_results.py`, `breakdown.py`,
-and figures in `experiment_colored/`.
-
-## Extension — vessel counting (1 / 2 / 3) at a suspected bearing ≤ 5°
-
-A **separate** extension that changes the *task*: instead of binary presence detection, the
-model **counts vessels (1 / 2 / 3)**, with the suspected/quiet vessel placed anywhere within
-**5°** of the loud one. Because a sidelobe of the loud vessel can fall far from its main lobe
-and land on a quiet bearing, the question becomes *"is there really a vessel at this 5°
-bearing, or just a sidelobe of the big one?"*
-
-| Dataset | Exact-count accuracy (1/2/3) | 1-vs-≥2 accuracy |
-|---|---|---|
-| `ocean_deep` | 0.62 | **0.93** |
-| `white_ctrl` | 0.65 | **0.94** |
-
-**Finding:** presence detection is reliable even at 5° (**93–94%** for "real vessel vs.
-sidelobe"), but *exact* enumeration of 2 vs 3 buried contacts is genuinely hard (~50%) — all
-error is off-by-one (2↔3), never wild, which is the honest expected behaviour.
-
-Full methodology, confusion matrices, and reproduction: **[`EXPERIMENT_VESSEL_COUNTING.md`](EXPERIMENT_VESSEL_COUNTING.md)**.
-New files (the binary pipeline is untouched): `gen_count.py`, `train_count.py`,
-`resume_gen.py`, `count_report.py`, and figures in `experiment_counting/`.
-
 ## Dependencies
 
 ```

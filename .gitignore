@@ -1,8 +1,5 @@
-# Datasets — too large for git (each ~200–400 MB of .npz files)
+# Datasets — too large for git (each ~400 MB of .npz files)
 synth_dataset*/
-# colored-noise + counting experiment datasets (regenerate via gen_dataset.py / gen_count.py)
-ds_*/
-dsc_*/
 
 # Older intermediate runs — only dualnet_v3 is the final model
 runs/dualnet_v1/
